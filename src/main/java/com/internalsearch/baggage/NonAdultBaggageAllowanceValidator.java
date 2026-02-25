@@ -3,24 +3,12 @@ package com.internalsearch.baggage;
 import java.util.*;
 import java.util.logging.Logger;
 
-/**
- * 非成人旅客行李额校验与补全工具。
- *
- * 当入参存在非成人旅客(CHD/INF)时，供应商返回的结果中非成人节点不一定包含行李额。
- * 此工具负责：
- * 1. 校验非成人行李额是否存在
- * 2. 根据降级策略补全缺失的行李额
- * 3. 记录缺失情况用于监控
- */
 public class NonAdultBaggageAllowanceValidator {
 
     private static final Logger log = Logger.getLogger(NonAdultBaggageAllowanceValidator.class.getName());
 
     public enum PassengerType {
-        ADT,  // Adult (成人)
-        CHD,  // Child (儿童, 2-11岁)
-        CNN,  // Child (儿童, 同CHD)
-        INF   // Infant (婴儿, 0-2岁)
+        ADT, CHD, CNN, INF
     }
 
     public static class BaggageAllowance {
@@ -35,7 +23,6 @@ public class NonAdultBaggageAllowanceValidator {
             this.weightInKg = weightInKg;
             this.pieceCount = pieceCount;
             this.description = description;
-            this.isFallback = false;
         }
 
         public Integer getWeightInKg() { return weightInKg; }
@@ -53,12 +40,8 @@ public class NonAdultBaggageAllowanceValidator {
 
         @Override
         public String toString() {
-            return "BaggageAllowance{" +
-                    "weightInKg=" + weightInKg +
-                    ", pieceCount=" + pieceCount +
-                    ", description='" + description + '\'' +
-                    ", isFallback=" + isFallback +
-                    '}';
+            return "BaggageAllowance{weight=" + weightInKg + "kg, piece=" + pieceCount +
+                    ", desc='" + description + "', fallback=" + isFallback + '}';
         }
     }
 
@@ -97,161 +80,77 @@ public class NonAdultBaggageAllowanceValidator {
 
         @Override
         public String toString() {
-            return "ValidationResult{" +
-                    "totalNonAdult=" + totalNonAdultSegments +
+            return "ValidationResult{totalNonAdult=" + totalNonAdultSegments +
                     ", withBaggage=" + segmentsWithBaggage +
                     ", withFallback=" + segmentsWithFallback +
-                    ", missing=" + missingSegments.size() +
-                    '}';
+                    ", missing=" + missingSegments.size() + '}';
         }
     }
 
     /**
-     * 校验非成人旅客的行李额是否完整。
-     * 不修改任何数据，仅做检查。
+     * 一个方法完成所有逻辑：校验非成人行李额，缺失时按降级策略补全，直接返回结果。
+     *
+     * 降级策略:
+     *   CHD/CNN → 取同航段成人行李额
+     *   INF     → 0kg/0件
      */
-    public ValidationResult validate(List<PassengerSegment> segments) {
+    public ValidationResult computeNonAdultBaggageAllowance(List<PassengerSegment> segments) {
         ValidationResult result = new ValidationResult();
 
-        for (PassengerSegment segment : segments) {
-            if (isNonAdult(segment.getPassengerType())) {
-                result.totalNonAdultSegments++;
-
-                BaggageAllowance baggage = segment.getBaggageAllowance();
-                if (baggage == null || baggage.isEmpty()) {
-                    result.missingSegments.add(segment.getSegmentId());
-                    result.warnings.add(String.format(
-                            "Non-adult baggage missing: segmentId=%s, paxType=%s, airline=%s, route=%s",
-                            segment.getSegmentId(),
-                            segment.getPassengerType(),
-                            segment.getAirlineCode(),
-                            segment.getRoute()
-                    ));
-                } else {
-                    result.segmentsWithBaggage++;
-                    if (baggage.isFallback()) {
-                        result.segmentsWithFallback++;
-                    }
+        Map<String, BaggageAllowance> adultBaggageBySegment = new HashMap<>();
+        for (PassengerSegment seg : segments) {
+            if (seg.getPassengerType() == PassengerType.ADT) {
+                BaggageAllowance b = seg.getBaggageAllowance();
+                if (b != null && !b.isEmpty()) {
+                    adultBaggageBySegment.put(seg.getSegmentId(), b);
                 }
             }
         }
 
-        if (!result.isAllPresent()) {
-            log.warning("Non-adult baggage allowance validation failed: " + result);
-        }
-
-        return result;
-    }
-
-    /**
-     * 校验并补全非成人旅客的行李额。
-     *
-     * 降级策略：
-     * 1. 如果已有行李额 → 保持不变
-     * 2. 如果缺失，且同航段存在成人行李额：
-     *    - 儿童(CHD/CNN): 使用成人行李额
-     *    - 婴儿(INF): 标记为无免费行李额(0kg/0件)
-     * 3. 如果完全无法推算 → 标记为待确认
-     */
-    public ValidationResult validateAndEnrich(List<PassengerSegment> segments) {
-        Map<String, BaggageAllowance> adultBaggageBySegment = buildAdultBaggageIndex(segments);
-
-        ValidationResult result = new ValidationResult();
-
-        for (PassengerSegment segment : segments) {
-            if (!isNonAdult(segment.getPassengerType())) {
+        for (PassengerSegment seg : segments) {
+            PassengerType pax = seg.getPassengerType();
+            if (pax == PassengerType.ADT) {
                 continue;
             }
 
             result.totalNonAdultSegments++;
-            BaggageAllowance baggage = segment.getBaggageAllowance();
+            BaggageAllowance baggage = seg.getBaggageAllowance();
 
             if (baggage != null && !baggage.isEmpty()) {
                 result.segmentsWithBaggage++;
                 continue;
             }
 
-            BaggageAllowance fallback = buildFallback(
-                    segment.getPassengerType(),
-                    segment.getSegmentId(),
-                    adultBaggageBySegment
-            );
+            BaggageAllowance fallback = null;
+            if (pax == PassengerType.CHD || pax == PassengerType.CNN) {
+                BaggageAllowance adultBaggage = adultBaggageBySegment.get(seg.getSegmentId());
+                if (adultBaggage != null) {
+                    fallback = new BaggageAllowance(adultBaggage.getWeightInKg(),
+                            adultBaggage.getPieceCount(), "Fallback: same as adult");
+                    fallback.setFallback(true);
+                }
+            } else if (pax == PassengerType.INF) {
+                fallback = new BaggageAllowance(0, 0, "Fallback: infant no free checked baggage");
+                fallback.setFallback(true);
+            }
 
             if (fallback != null) {
-                segment.setBaggageAllowance(fallback);
+                seg.setBaggageAllowance(fallback);
                 result.segmentsWithBaggage++;
                 result.segmentsWithFallback++;
-                result.warnings.add(String.format(
-                        "Fallback baggage applied: segmentId=%s, paxType=%s, baggage=%s",
-                        segment.getSegmentId(),
-                        segment.getPassengerType(),
-                        fallback
-                ));
+                result.warnings.add(String.format("Fallback applied: segment=%s, pax=%s, baggage=%s",
+                        seg.getSegmentId(), pax, fallback));
             } else {
-                result.missingSegments.add(segment.getSegmentId());
-                result.warnings.add(String.format(
-                        "Unable to determine baggage: segmentId=%s, paxType=%s, airline=%s",
-                        segment.getSegmentId(),
-                        segment.getPassengerType(),
-                        segment.getAirlineCode()
-                ));
+                result.missingSegments.add(seg.getSegmentId());
+                result.warnings.add(String.format("Baggage unknown: segment=%s, pax=%s, airline=%s",
+                        seg.getSegmentId(), pax, seg.getAirlineCode()));
             }
+        }
+
+        if (!result.isAllPresent()) {
+            log.warning("Non-adult baggage validation failed: " + result);
         }
 
         return result;
-    }
-
-    private BaggageAllowance buildFallback(PassengerType paxType, String segmentId,
-                                           Map<String, BaggageAllowance> adultBaggageBySegment) {
-        switch (paxType) {
-            case CHD:
-            case CNN:
-                return buildChildFallback(segmentId, adultBaggageBySegment);
-            case INF:
-                return buildInfantFallback();
-            default:
-                return null;
-        }
-    }
-
-    private BaggageAllowance buildChildFallback(String segmentId,
-                                                 Map<String, BaggageAllowance> adultBaggageBySegment) {
-        BaggageAllowance adultBaggage = adultBaggageBySegment.get(segmentId);
-        if (adultBaggage != null && !adultBaggage.isEmpty()) {
-            BaggageAllowance fallback = new BaggageAllowance(
-                    adultBaggage.getWeightInKg(),
-                    adultBaggage.getPieceCount(),
-                    "Fallback: same as adult"
-            );
-            fallback.setFallback(true);
-            return fallback;
-        }
-        return null;
-    }
-
-    private BaggageAllowance buildInfantFallback() {
-        BaggageAllowance fallback = new BaggageAllowance(0, 0,
-                "Fallback: infant typically has no free checked baggage");
-        fallback.setFallback(true);
-        return fallback;
-    }
-
-    private Map<String, BaggageAllowance> buildAdultBaggageIndex(List<PassengerSegment> segments) {
-        Map<String, BaggageAllowance> index = new HashMap<>();
-        for (PassengerSegment segment : segments) {
-            if (segment.getPassengerType() == PassengerType.ADT) {
-                BaggageAllowance baggage = segment.getBaggageAllowance();
-                if (baggage != null && !baggage.isEmpty()) {
-                    index.put(segment.getSegmentId(), baggage);
-                }
-            }
-        }
-        return index;
-    }
-
-    private boolean isNonAdult(PassengerType type) {
-        return type == PassengerType.CHD
-                || type == PassengerType.CNN
-                || type == PassengerType.INF;
     }
 }
